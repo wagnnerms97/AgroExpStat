@@ -221,3 +221,37 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+
+
+
+
+#R
+# Arquivos de histórico e sessão do R
+.Rhistory
+.Rapp.history
+.RData
+.Ruserdata
+
+# Configurações locais e temporários do RStudio
+.Rproj.user/
+*.Rproj
+
+# Arquivos de saída do R Markdown / Quarto / knitr
+*_cache/
+/cache/
+*.utf8.md
+*.knit.md
+*.html
+*.pdf
+
+# Arquivos de pacotes e compilação (caso crie pacotes em R)
+*.Rcheck/
+/*.tar.gz
+/*.tgz
+src/*.o
+src/*.so
+src/*.dll
+
+# Variáveis de ambiente (senhas e chaves de API)
+.Renviron
