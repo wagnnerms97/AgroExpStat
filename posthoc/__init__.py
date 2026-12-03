@@ -1,0 +1,1 @@
+from .posthoc import test_multiple_comparisons
