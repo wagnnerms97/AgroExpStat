@@ -17,38 +17,78 @@ def dic(
     alpha_t=0.05,
     mcomp="tukey",
     dw_alternative="greater",
+    ordenar=True,      #ordena por trat (estilo AgroR); False: mantém a ordem original
     verbose=True
 ):
     trats = [trat] if isinstance(trat, str) else list(trat)
     resps = [vars_resp] if isinstance(vars_resp, str) else list(vars_resp)
 
+    # ---------- validações ----------
     if len(trats) < 1:
         raise ValueError("trat deve conter pelo menos 1 fator.")
+    faltando = [c for c in trats + resps if c not in dados.columns]
+    if faltando:
+        raise KeyError(f"Colunas não encontradas: {faltando}")
+    if set(trats) & set(resps):
+        raise ValueError("Uma coluna não pode ser ao mesmo tempo fator e resposta.")
+    if dw_alternative not in ("greater", "less", "two-sided"):
+        raise ValueError("dw_alternative deve ser 'greater', 'less' ou 'two-sided'.")
 
     resultados_gerais = {}
 
     for resp in resps:
-        df_sub = dados[trats + [resp]].dropna().copy()
+        df_sub = dados[trats + [resp]].dropna().reset_index(drop=True).copy()
 
-        # 1. Modelo OLS e ANOVA completa (funciona para 1, 2, 3... N fatores)
-        formula = f"{resp} ~ {' * '.join(f'C({v})' for v in trats)}"
+        for c in trats:
+            if isinstance(df_sub[c].dtype, pd.CategoricalDtype):
+                df_sub[c] = df_sub[c].cat.remove_unused_categories()
+
+        # correção do bug do scipy.bartlett com inteiros
+        df_sub[resp] = df_sub[resp].astype(float)
+
+        if ordenar:
+            df_sub = df_sub.sort_values(by=trats, kind="mergesort").reset_index(drop=True)
+
+        # checagens de níveis e balanceamento
+        for t in trats:
+            if df_sub[t].nunique() < 2:
+                raise ValueError(f"O fator '{t}' precisa ter pelo menos 2 níveis.")
+
+        contagem = df_sub.groupby(trats).size()
+        niveis_possiveis = np.prod([df_sub[t].nunique() for t in trats])
+        if contagem.nunique() > 1 or len(contagem) < niveis_possiveis:
+            print(f"[AVISO] '{resp}': delineamento desbalanceado (repetições diferentes "
+                  "ou combinações sem observações). Tukey/Scott-Knott assumem repetições iguais.")
+
+        # ---------- modelo ----------
+        termos_trat = " * ".join(f"C(Q('{v}'))" for v in trats)
+        formula = f"Q('{resp}') ~ {termos_trat}"
         modelo = ols(formula, data=df_sub).fit()
 
-        anova = sm.stats.anova_lm(modelo, typ=2)
+        # typ=1: soma de quadrados sequencial (igual ao aov do R)
+        anova = sm.stats.anova_lm(modelo, typ=1)
         anova["mean_sq"] = anova["sum_sq"] / anova["df"]
         anova_completa = anova[["df", "sum_sq", "mean_sq", "F", "PR(>F)"]].copy()
         anova_completa.columns = ["Df", "Sum Sq", "Mean Sq", "F value", "Pr(>F)"]
-        anova_completa.index = [
-            "Residuals" if idx == "Residual" else idx.replace("C(", "").replace(")", "")
-            for idx in anova_completa.index
-        ]
+
+        def limpar(idx):
+            if idx == "Residual":
+                return "Residuals"
+            for v in trats:
+                idx = idx.replace(f"C(Q('{v}'))", v)
+            return idx
+
+        anova_completa.index = [limpar(i) for i in anova_completa.index]
 
         qm_res = anova_completa.loc["Residuals", "Mean Sq"]
-        cv = (np.sqrt(qm_res) / df_sub[resp].mean()) * 100.0
+        media_geral = df_sub[resp].mean()
+        cv = np.nan if np.isclose(media_geral, 0) else (np.sqrt(qm_res) / abs(media_geral)) * 100.0
 
-        # 2. Pressupostos e Teste de Médias
+        # ---------- diagnósticos e pós-teste ----------
         df_norm = normality_test(modelo.resid, alpha=alpha_f)
-        df_homog = homogeneity_test(df_sub, resp, trats, alpha=alpha_f)
+        df_res = df_sub.copy()
+        df_res[resp] = modelo.resid.to_numpy()
+        df_homog = homogeneity_test(df_res, resp, trats, alpha=alpha_f)
         df_indep = independence_test(modelo, alternative=dw_alternative, alpha=alpha_f)
         posthoc = test_multiple_comparisons(
             df_sub, resp, trats, anova_completa, mcomp=mcomp, alpha=alpha_t
@@ -61,7 +101,7 @@ def dic(
             "normalidade": df_norm,
             "homogeneidade": df_homog,
             "independencia": df_indep,
-            "posthoc": posthoc
+            "posthoc": posthoc,
         }
 
         if verbose:

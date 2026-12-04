@@ -136,23 +136,69 @@ def _p_valor_anova(anova_tabela, termos):
     alvo = set(termos)
     for idx in anova_tabela.index:
         limpo = idx.replace("C(", "").replace(")", "").replace(" ", "")
-        partes = set(limpo.split(":"))
-        if partes == alvo:
+        if set(limpo.split(":")) == alvo:
             return anova_tabela.loc[idx, "Pr(>F)"]
     raise KeyError(f"Termo '{':'.join(termos)}' não encontrado na anova_tabela.")
 
 
-def _desdobrar_n_fatores(dados, resp, fatores, qm_res, gl_res, mcomp, alpha):
-    """
-    Desdobra uma interação de N fatores (N >= 2), comparando cada fator dentro das
-    combinações dos demais N-1 fatores e concatenando as letras na ordem dos fatores
-    (posições pares em minúsculo, posições ímpares em MAIÚSCULO: aA, aAa, aAaA...).
-    """
-    letras_por_fator = [{} for _ in fatores]
+def _desdobrar_2_fatores(dados, resp, fatores, qm_res, gl_res, mcomp, alpha):
+    """Tabela única combinada para 2 fatores (ex: aA)."""
+    fator_a, fator_b = fatores[0], fatores[1]
+    letras_a = {}
+    letras_b = {}
+
+    for nivel_b, sub_dados in dados.groupby(fator_b, observed=False):
+        resumo = (
+            sub_dados.groupby(fator_a, observed=False)[resp]
+            .agg(media="mean", desvio="std", n="count")
+            .sort_values(by="media", ascending=False)
+        )
+        sq_desd = np.sum(resumo["n"] * (resumo["media"] - sub_dados[resp].mean()) ** 2)
+        gl_desd = len(resumo) - 1
+        p_desd = 1.0 - stats.f.cdf((sq_desd / gl_desd) / qm_res, gl_desd, gl_res)
+        sig = p_desd < alpha
+
+        df_comp = _montar_tabela_simples(resumo, sig, qm_res, gl_res, mcomp, alpha)
+        for _, row in df_comp.iterrows():
+            letra = row["letra"].lower() if sig else "a"
+            letras_a[(row["tratamento"], nivel_b)] = letra
+
+    for nivel_a, sub_dados in dados.groupby(fator_a, observed=False):
+        resumo = (
+            sub_dados.groupby(fator_b, observed=False)[resp]
+            .agg(media="mean", desvio="std", n="count")
+            .sort_values(by="media", ascending=False)
+        )
+        sq_desd = np.sum(resumo["n"] * (resumo["media"] - sub_dados[resp].mean()) ** 2)
+        gl_desd = len(resumo) - 1
+        p_desd = 1.0 - stats.f.cdf((sq_desd / gl_desd) / qm_res, gl_desd, gl_res)
+        sig = p_desd < alpha
+
+        df_comp = _montar_tabela_simples(resumo, sig, qm_res, gl_res, mcomp, alpha)
+        for _, row in df_comp.iterrows():
+            letra = row["letra"].upper() if sig else "A"
+            letras_b[(nivel_a, row["tratamento"])] = letra
+
+    tabela = (
+        dados.groupby([fator_a, fator_b], observed=False)[resp]
+        .agg(media="mean", desvio="std")
+        .reset_index()
+        .sort_values(by=[fator_b, "media"], ascending=[True, False])
+        .reset_index(drop=True)
+    )
+    tabela["letra"] = [
+        f"{letras_a[(r[fator_a], r[fator_b])]}{letras_b[(r[fator_a], r[fator_b])]}"
+        for _, r in tabela.iterrows()
+    ]
+    return tabela[[fator_a, fator_b, "media", "desvio", "letra"]]
+
+
+def _desdobrar_mais_de_2_fatores(dados, resp, fatores, qm_res, gl_res, mcomp, alpha):
+    """Tabelas separadas por fatia quando N > 2 fatores (padrão AgroR::FAT3DIC)."""
+    tabelas_separadas = {}
 
     for idx_alvo, fator_alvo in enumerate(fatores):
         fatores_fixos = [f for i, f in enumerate(fatores) if i != idx_alvo]
-        maiuscula = (idx_alvo % 2 == 1)
 
         for niveis_fixos, sub_dados in dados.groupby(fatores_fixos, observed=False):
             if not isinstance(niveis_fixos, tuple):
@@ -167,45 +213,17 @@ def _desdobrar_n_fatores(dados, resp, fatores, qm_res, gl_res, mcomp, alpha):
             gl_desd = len(resumo) - 1
             p_desd = 1.0 - stats.f.cdf((sq_desd / gl_desd) / qm_res, gl_desd, gl_res)
 
-            df_comp = _montar_tabela_simples(resumo, p_desd < alpha, qm_res, gl_res, mcomp, alpha)
+            condicoes = ", ".join(f"{f}={v}" for f, v in zip(fatores_fixos, niveis_fixos))
+            chave = f"{fator_alvo} dentro de ({condicoes})"
 
-            for _, row in df_comp.iterrows():
-                chave_completa = []
-                it_fixos = iter(niveis_fixos)
-                for i in range(len(fatores)):
-                    if i == idx_alvo:
-                        chave_completa.append(row["tratamento"])
-                    else:
-                        chave_completa.append(next(it_fixos))
-                letra = row["letra"].upper() if maiuscula else row["letra"].lower()
-                letras_por_fator[idx_alvo][tuple(chave_completa)] = letra
+            tabelas_separadas[chave] = _montar_tabela_simples(
+                resumo, p_desd < alpha, qm_res, gl_res, mcomp, alpha
+            )
 
-    ordem_sort = list(reversed(fatores[1:])) + ["media"]
-    asc_sort = [True] * (len(fatores) - 1) + [False]
-
-    tabela = (
-        dados.groupby(fatores, observed=False)[resp]
-        .agg(media="mean", desvio="std")
-        .reset_index()
-        .sort_values(by=ordem_sort, ascending=asc_sort)
-        .reset_index(drop=True)
-    )
-
-    tabela["letra"] = [
-        "".join(
-            letras_por_fator[i][tuple(row[f] for f in fatores)]
-            for i in range(len(fatores))
-        )
-        for _, row in tabela.iterrows()
-    ]
-
-    return tabela[fatores + ["media", "desvio", "letra"]]
+    return tabelas_separadas
 
 
 def test_multiple_comparisons(dados, resp, trat, anova_tabela, mcomp="tukey", alpha=0.05):
-    """
-    Executa comparações múltiplas para 1 fator (['A']) ou N fatores (['A', 'B', ..., 'N']).
-    """
     trats = [trat] if isinstance(trat, str) else list(trat)
     if len(trats) < 1:
         raise ValueError("trat deve conter pelo menos 1 fator.")
@@ -214,7 +232,7 @@ def test_multiple_comparisons(dados, resp, trat, anova_tabela, mcomp="tukey", al
     qm_res = anova_tabela.loc[idx_res, "Mean Sq"]
     gl_res = int(anova_tabela.loc[idx_res, "Df"])
 
-    # CASO 1: 1 Fator (f1) -> retorna DataFrame direto
+    # CASO 1: 1 Fator -> DataFrame direto
     if len(trats) == 1:
         fator = trats[0]
         resumo = (
@@ -225,25 +243,31 @@ def test_multiple_comparisons(dados, resp, trat, anova_tabela, mcomp="tukey", al
         sig = _p_valor_anova(anova_tabela, [fator]) < alpha
         return _montar_tabela_simples(resumo, sig, qm_res, gl_res, mcomp, alpha)
 
-    # CASO 2: N Fatores (f2 ... fn) -> percorre da maior interação até efeitos principais
+    # CASO 2: 2 ou mais fatores
     resultados = {}
     termos_cobertos = []
 
     for ordem in range(len(trats), 0, -1):
         for comb in combinations(trats, ordem):
             comb_set = set(comb)
-            # Pula se esta combinação já estiver contida em uma interação maior significativa
             if any(comb_set.issubset(maior) for maior in termos_cobertos):
                 continue
 
             p_val = _p_valor_anova(anova_tabela, comb)
 
-            if ordem > 1:
+            if ordem == 2:
                 if p_val < alpha:
                     chave = " * ".join(comb)
-                    resultados[chave] = _desdobrar_n_fatores(
+                    resultados[chave] = _desdobrar_2_fatores(
                         dados, resp, list(comb), qm_res, gl_res, mcomp, alpha
                     )
+                    termos_cobertos.append(comb_set)
+            elif ordem > 2:
+                if p_val < alpha:
+                    separadas = _desdobrar_mais_de_2_fatores(
+                        dados, resp, list(comb), qm_res, gl_res, mcomp, alpha
+                    )
+                    resultados.update(separadas)
                     termos_cobertos.append(comb_set)
             else:
                 fator = comb[0]
@@ -256,7 +280,6 @@ def test_multiple_comparisons(dados, resp, trat, anova_tabela, mcomp="tukey", al
                     resumo, p_val < alpha, qm_res, gl_res, mcomp, alpha
                 )
 
-    # Se houve apenas 1 interação de ordem máxima significativa (ex: A*B ou A*B*C), retorna o DataFrame direto
     if len(resultados) == 1:
         return next(iter(resultados.values()))
 

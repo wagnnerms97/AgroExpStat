@@ -5,7 +5,8 @@ from scipy import stats
 
 def homogeneity_test(df, resp, trat, alpha=0.05):
     trats = [trat] if isinstance(trat, str) else list(trat)
-    grupos = [grupo[resp].values for _, grupo in df.groupby(trats, observed=False)]
+    grupos = [grupo[resp].values for _, grupo in df.groupby(trat)]
+    #grupos = [grupo[resp].to_numpy(dtype=float) for _, grupo in df.groupby(trats, observed=False)]
 
     # 1. Teste de Bartlett (bartlett.test do R)
     bt_stat, bt_p = stats.bartlett(*grupos)
